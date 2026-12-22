@@ -156,6 +156,7 @@ class EditTransactionViewModel @Inject constructor(
 
             val getAccounts = accountsAct(Unit)
             if (getAccounts.isEmpty()) {
+                toaster.show(R.string.msg_create_account_first)
                 closeScreen()
                 return@launch
             }

@@ -48,15 +48,42 @@ class LedgerSynchronizer(
     private val clock: () -> Long = System::currentTimeMillis,
 ) {
 
-    suspend fun sync(): SyncReport {
+    suspend fun sync(onStep: (SyncStep) -> Unit = {}): SyncReport {
+        stateStore.load() ?: throw SharedLedgerException.NotShared()
+        var attempt = 0
+        while (true) {
+            onStep(SyncStep.READING)
+            val remote = readDocument(transport, json)
+            try {
+                return performSync(remote = remote, onStep = onStep)
+            } catch (e: SharedLedgerException.Conflict) {
+                attempt++
+                if (attempt >= MAX_CONFLICT_RETRIES) throw e
+            }
+        }
+    }
+
+    suspend fun syncWithRemote(
+        remote: SharedLedgerDocument?,
+        onStep: (SyncStep) -> Unit = {},
+    ): SyncReport = try {
+        performSync(remote = remote, onStep = onStep)
+    } catch (e: SharedLedgerException.Conflict) {
+        sync(onStep)
+    }
+
+    private suspend fun performSync(
+        remote: SharedLedgerDocument?,
+        onStep: (SyncStep) -> Unit,
+    ): SyncReport {
         val state = stateStore.load() ?: throw SharedLedgerException.NotShared()
         val now = clock()
 
-        val remote = readDocument(transport, json)
         if (remote != null && remote.ledgerId != state.ledgerId) {
             throw SharedLedgerException.WrongLedger()
         }
 
+        onStep(SyncStep.SAVING_LOCAL)
         val local = store.snapshot()
         val stamped = LedgerMerger.stampLocalChanges(
             localSnapshot = local,
@@ -90,22 +117,30 @@ class LedgerSynchronizer(
             )
         )
 
-        transport.write(
-            json.encodeToString(
-                SharedLedgerDocument.serializer(),
-                SharedLedgerDocument(
-                    ledgerId = state.ledgerId,
-                    name = remote?.name ?: state.ledgerName,
-                    members = members,
-                    records = records,
-                )
-            )
-        )
-
         val sent = records.count { record ->
             val remoteRecord = remoteByKey[record.key]
             remoteRecord == null || record.winsOver(remoteRecord)
         }
+        val memberAlreadyRegistered = remote?.members?.any {
+            it.id == state.deviceId && it.name == state.memberName
+        } == true
+        val shouldWrite = remote == null || sent > 0 || !memberAlreadyRegistered
+
+        if (shouldWrite) {
+            onStep(SyncStep.WRITING)
+            transport.write(
+                json.encodeToString(
+                    SharedLedgerDocument.serializer(),
+                    SharedLedgerDocument(
+                        ledgerId = state.ledgerId,
+                        name = remote?.name ?: state.ledgerName,
+                        members = members,
+                        records = records,
+                    )
+                )
+            )
+        }
+
         return SyncReport(
             received = changes.upserts.size,
             deleted = changes.deletes.size,
@@ -115,6 +150,8 @@ class LedgerSynchronizer(
     }
 
     companion object {
+        private const val MAX_CONFLICT_RETRIES = 3
+
         /**
          * @return the shared ledger stored in the file, or null if the file is empty.
          */

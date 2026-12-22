@@ -8,11 +8,23 @@ import com.ivy.data.DataWriteEvent
 import com.ivy.data.db.IvyRoomDatabase
 import com.ivy.data.workspace.Workspace
 import com.ivy.data.workspace.WorkspaceRegistry
+import com.ivy.data.workspace.WorkspaceSyncTrigger
+import com.ivy.sharedwallet.drive.GoogleDriveFileNameCache
+import com.ivy.sharedwallet.drive.GoogleDriveLedgerAuth
+import com.ivy.sharedwallet.drive.GoogleDriveLedgerClient
+import com.ivy.sharedwallet.drive.GoogleDriveLedgerTransportProvider
 import com.ivy.sharedwallet.engine.LedgerSynchronizer
+import com.ivy.sharedwallet.engine.LedgerTransport
+import com.ivy.sharedwallet.engine.SharedLedgerDocument
 import com.ivy.sharedwallet.engine.SharedLedgerException
 import com.ivy.sharedwallet.engine.SharingState
 import com.ivy.sharedwallet.engine.SyncReport
+import com.ivy.sharedwallet.engine.SyncStep
+import com.ivy.sharedwallet.webdav.WebDavCredentialStore
+import com.ivy.sharedwallet.webdav.WebDavCredentials
+import com.ivy.sharedwallet.webdav.WebDavLedgerTransportProvider
 import dagger.hilt.android.qualifiers.ApplicationContext
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
@@ -34,10 +46,11 @@ data class WorkspaceInfo(
 
 /**
  * Entry point for workspaces and their sharing:
- * create/switch/delete workspaces, share a workspace through a file,
- * join a workspace somebody shared and sync them.
+ * create/switch/delete workspaces, share a workspace via Google Drive REST API, WebDAV,
+ * or Android SAF, join a workspace somebody shared and sync them.
  */
 @Singleton
+@Suppress("LongParameterList", "TooManyFunctions")
 class SharedWorkspacesManager @Inject constructor(
     @ApplicationContext
     private val context: Context,
@@ -46,7 +59,12 @@ class SharedWorkspacesManager @Inject constructor(
     private val transports: LedgerTransportFactory,
     private val dataObserver: DataObserver,
     private val json: Json,
-) {
+    private val driveAuth: GoogleDriveLedgerAuth,
+    private val driveClient: GoogleDriveLedgerClient,
+    private val driveFileNames: GoogleDriveFileNameCache,
+    private val driveProvider: GoogleDriveLedgerTransportProvider,
+    private val webDavCredentials: WebDavCredentialStore,
+) : WorkspaceSyncTrigger {
     private val mutex = Mutex()
     private val dir: File get() = File(context.filesDir, "shared_ledgers")
 
@@ -74,8 +92,10 @@ class SharedWorkspacesManager @Inject constructor(
     fun renameWorkspace(id: String, name: String): Unit = registry.rename(id, name)
 
     suspend fun deleteWorkspace(id: String): Unit = withContext(Dispatchers.IO) {
+        val oldLocation = stateStore(id).loadBlocking()?.location
         registry.delete(id)
         stateStore(id).clear()
+        cleanupWebDavCredentialsIfUnused(oldLocation)
     }
 
     /**
@@ -94,9 +114,12 @@ class SharedWorkspacesManager @Inject constructor(
         workspaceId: String,
         location: String,
         memberName: String,
+        onStep: (SyncStep) -> Unit = {},
     ): SyncReport = mutex.withLock {
         val workspace = registry.find(workspaceId) ?: error("Unknown workspace")
-        val existing = LedgerSynchronizer.readDocument(transports.create(location), json)
+        onStep(SyncStep.READING)
+        val transport = transports.create(location)
+        val existing = LedgerSynchronizer.readDocument(transport, json)
         if (existing != null) throw SharedLedgerException.AlreadyShared()
         stateStore(workspaceId).save(
             SharingState(
@@ -107,19 +130,87 @@ class SharedWorkspacesManager @Inject constructor(
                 memberName = memberName,
             )
         )
-        syncLocked(workspace)
+        syncLocked(
+            workspace = workspace,
+            prefetchedRemote = null,
+            hasPrefetchedRemote = true,
+            transportOverride = transport,
+            onStep = onStep,
+        )
+    }
+
+    /**
+     * Creates a new `.ivyshared.json` file directly in Google Drive via REST API v3
+     * and shares [workspaceId] through it.
+     */
+    suspend fun shareViaGoogleDrive(
+        workspaceId: String,
+        memberName: String,
+        onStep: (SyncStep) -> Unit = {},
+    ): SyncReport = mutex.withLock {
+        val workspace = registry.find(workspaceId) ?: error("Unknown workspace")
+        onStep(SyncStep.READING)
+        val token = driveAuth.accessToken()
+        val fileName = "${workspace.name}.ivyshared.json"
+        val file = driveClient.createFile(token = token, name = fileName, content = "")
+        driveFileNames.save(file.id, file.name)
+        val location = GoogleDriveLedgerTransportProvider.locationFor(file.id)
+        stateStore(workspaceId).save(
+            SharingState(
+                ledgerId = UUID.randomUUID().toString(),
+                ledgerName = workspace.name,
+                location = location,
+                deviceId = deviceId(),
+                memberName = memberName,
+            )
+        )
+        syncLocked(
+            workspace = workspace,
+            prefetchedRemote = null,
+            hasPrefetchedRemote = true,
+            transportOverride = driveProvider.createWithVersion(file.id, file.version),
+            onStep = onStep,
+        )
+    }
+
+    suspend fun shareViaWebDav(
+        workspaceId: String,
+        url: String,
+        username: String,
+        password: String,
+        memberName: String,
+        onStep: (SyncStep) -> Unit = {},
+    ): SyncReport {
+        val normalizedUrl = url.trim()
+        require(WebDavLedgerTransportProvider.isWebDavUrl(normalizedUrl)) {
+            "WebDAV URL must start with https:// or http://"
+        }
+        webDavCredentials.save(normalizedUrl, WebDavCredentials(username.trim(), password))
+        return share(
+            workspaceId = workspaceId,
+            location = normalizedUrl,
+            memberName = memberName,
+            onStep = onStep,
+        )
     }
 
     /**
      * Joins a workspace somebody else shared: creates a new local workspace
      * and downloads its data into it.
      */
-    suspend fun join(location: String, memberName: String): Workspace = mutex.withLock {
-        val document = LedgerSynchronizer.readDocument(transports.create(location), json)
+    suspend fun join(
+        location: String,
+        memberName: String,
+        onStep: (SyncStep) -> Unit = {},
+    ): Workspace = mutex.withLock {
+        onStep(SyncStep.READING)
+        val transport = transports.create(location)
+        val document = LedgerSynchronizer.readDocument(transport, json)
             ?: throw SharedLedgerException.InvalidDocument("the file is empty")
         registry.all().firstOrNull { stateStore(it.id).loadBlocking()?.ledgerId == document.ledgerId }
             ?.let { return@withLock it }
 
+        onStep(SyncStep.SAVING_LOCAL)
         val workspace = withContext(Dispatchers.IO) { registry.create(document.name) }
         seedSettings(workspace)
         stateStore(workspace.id).save(
@@ -131,17 +222,61 @@ class SharedWorkspacesManager @Inject constructor(
                 memberName = memberName,
             )
         )
-        syncLocked(workspace)
+        syncLocked(
+            workspace = workspace,
+            prefetchedRemote = document,
+            hasPrefetchedRemote = true,
+            transportOverride = transport,
+            onStep = onStep,
+        )
         workspace
     }
 
-    suspend fun stopSharing(workspaceId: String): Unit = mutex.withLock {
-        stateStore(workspaceId).clear()
+    suspend fun joinViaGoogleDrive(
+        fileId: String,
+        fileName: String,
+        memberName: String,
+        onStep: (SyncStep) -> Unit = {},
+    ): Workspace {
+        driveFileNames.save(fileId, fileName)
+        return join(
+            location = GoogleDriveLedgerTransportProvider.locationFor(fileId),
+            memberName = memberName,
+            onStep = onStep,
+        )
     }
 
-    suspend fun sync(workspaceId: String): SyncReport = mutex.withLock {
+    suspend fun joinViaWebDav(
+        url: String,
+        username: String,
+        password: String,
+        memberName: String,
+        onStep: (SyncStep) -> Unit = {},
+    ): Workspace {
+        val normalizedUrl = url.trim()
+        require(WebDavLedgerTransportProvider.isWebDavUrl(normalizedUrl)) {
+            "WebDAV URL must start with https:// or http://"
+        }
+        webDavCredentials.save(normalizedUrl, WebDavCredentials(username.trim(), password))
+        return join(
+            location = normalizedUrl,
+            memberName = memberName,
+            onStep = onStep,
+        )
+    }
+
+    suspend fun stopSharing(workspaceId: String): Unit = mutex.withLock {
+        val oldLocation = stateStore(workspaceId).loadBlocking()?.location
+        stateStore(workspaceId).clear()
+        cleanupWebDavCredentialsIfUnused(oldLocation)
+    }
+
+    suspend fun sync(
+        workspaceId: String,
+        onStep: (SyncStep) -> Unit = {},
+    ): SyncReport = mutex.withLock {
         val workspace = registry.find(workspaceId) ?: error("Unknown workspace")
-        syncLocked(workspace)
+        syncLocked(workspace = workspace, onStep = onStep)
     }
 
     /**
@@ -163,17 +298,44 @@ class SharedWorkspacesManager @Inject constructor(
         return success
     }
 
-    private suspend fun syncLocked(workspace: Workspace): SyncReport {
+    override suspend fun syncActiveWorkspace(): Result<Boolean> {
+        val active = registry.active()
+        if (!stateStore(active.id).exists()) {
+            return Result.success(false)
+        }
+        return try {
+            sync(active.id)
+            Result.success(true)
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: Exception) {
+            Timber.e(e, "Failed to sync active workspace ${active.name}")
+            Result.failure(e)
+        }
+    }
+
+    private suspend fun syncLocked(
+        workspace: Workspace,
+        prefetchedRemote: SharedLedgerDocument? = null,
+        hasPrefetchedRemote: Boolean = false,
+        transportOverride: LedgerTransport? = null,
+        onStep: (SyncStep) -> Unit = {},
+    ): SyncReport {
         val stateStore = stateStore(workspace.id)
         val state = stateStore.load() ?: throw SharedLedgerException.NotShared()
         return try {
             val report = withDatabase(workspace) { db ->
-                LedgerSynchronizer(
-                    transport = transports.create(state.location),
+                val synchronizer = LedgerSynchronizer(
+                    transport = transportOverride ?: transports.create(state.location),
                     store = RoomLocalLedgerStore(db, json),
                     stateStore = stateStore,
                     json = json,
-                ).sync()
+                )
+                if (hasPrefetchedRemote) {
+                    synchronizer.syncWithRemote(prefetchedRemote, onStep)
+                } else {
+                    synchronizer.sync(onStep)
+                }
             }
             if (registry.active().id == workspace.id && (report.received > 0 || report.deleted > 0)) {
                 dataObserver.post(DataWriteEvent.AllDataChange)
@@ -182,6 +344,14 @@ class SharedWorkspacesManager @Inject constructor(
         } catch (e: Exception) {
             stateStore.load()?.let { stateStore.save(it.copy(lastError = e.message ?: e.javaClass.simpleName)) }
             throw e
+        }
+    }
+
+    private fun cleanupWebDavCredentialsIfUnused(location: String?) {
+        if (location == null || !WebDavLedgerTransportProvider.isWebDavUrl(location)) return
+        val stillUsed = registry.all().any { stateStore(it.id).loadBlocking()?.location == location }
+        if (!stillUsed) {
+            webDavCredentials.remove(location)
         }
     }
 
@@ -238,11 +408,21 @@ class SharedWorkspacesManager @Inject constructor(
 
     companion object {
         fun persistUriPermission(context: Context, uri: Uri) {
-            val flags = Intent.FLAG_GRANT_READ_URI_PERMISSION or Intent.FLAG_GRANT_WRITE_URI_PERMISSION
+            val resolver = context.contentResolver
+            val readWriteFlags = Intent.FLAG_GRANT_READ_URI_PERMISSION or
+                Intent.FLAG_GRANT_WRITE_URI_PERMISSION
             try {
-                context.contentResolver.takePersistableUriPermission(uri, flags)
+                resolver.takePersistableUriPermission(uri, readWriteFlags)
             } catch (e: SecurityException) {
-                Timber.w(e, "Can't persist access to $uri")
+                Timber.w(e, "Can't persist read/write access to $uri")
+                try {
+                    resolver.takePersistableUriPermission(
+                        uri,
+                        Intent.FLAG_GRANT_READ_URI_PERMISSION
+                    )
+                } catch (readOnlyError: SecurityException) {
+                    Timber.w(readOnlyError, "Can't persist read access to $uri")
+                }
             }
         }
     }
