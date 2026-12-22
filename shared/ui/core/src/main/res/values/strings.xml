@@ -498,4 +498,5 @@
     <string name="language">Language</string>
     <string name="advanced_features">Advanced features</string>
     <string name="workspaces_and_sharing">Workspaces &amp; sharing</string>
+    <string name="msg_create_account_first">Create an account first in the Accounts tab</string>
 </resources>

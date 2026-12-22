@@ -240,4 +240,109 @@ class LedgerSynchronizerTest {
         json.decodeFromString(SharedLedgerDocument.serializer(), file.content!!)
             .records.any { it.type == "future_type" } shouldBe true
     }
+
+    @Test
+    fun `syncWithRemote skips read, applies prefetched records, writes update, and emits steps`() = runTest {
+        val file = object : LedgerTransport {
+            var readCount = 0
+            var written: String? = null
+            override suspend fun read(): String? {
+                readCount++
+                error("read() must not be called for prefetched remote documents")
+            }
+
+            override suspend fun write(content: String) {
+                written = content
+            }
+        }
+        val clock = Clock()
+        val luis = Device("Luis", file, clock)
+        val prefetched = SharedLedgerDocument(
+            ledgerId = "ledger-1",
+            name = "Family",
+            members = listOf(LedgerMember("device-Ana", "Ana", 100)),
+            records = listOf(SyncRecord("transactions", "t1", 100, "device-Ana", trn(42))),
+        )
+        val steps = mutableListOf<SyncStep>()
+
+        val report = luis.synchronizer.syncWithRemote(prefetched, onStep = steps::add)
+
+        file.readCount shouldBe 0
+        luis.amount("t1") shouldBe 42
+        report.received shouldBe 1
+        steps shouldBe listOf(SyncStep.SAVING_LOCAL, SyncStep.WRITING)
+        val writtenDoc = json.decodeFromString(SharedLedgerDocument.serializer(), file.written!!)
+        writtenDoc.members.map { it.name } shouldBe listOf("Ana", "Luis")
+        writtenDoc.records.any { it.id == "t1" } shouldBe true
+    }
+
+    @Test
+    fun `read-only sync skips write when member is already registered and sent is zero`() = runTest {
+        val file = FakeFile()
+        val clock = Clock()
+        val ana = Device("Ana", file, clock)
+        ana.put("t1", 10)
+        ana.sync()
+
+        var writeCount = 0
+        val countingFile = object : LedgerTransport {
+            override suspend fun read(): String? = file.content
+            override suspend fun write(content: String) {
+                writeCount++
+                file.content = content
+            }
+        }
+        val luis = Device("Luis", countingFile, clock)
+        luis.sync() // First sync registers Luis and writes once
+        writeCount shouldBe 1
+
+        writeCount = 0
+        val steps = mutableListOf<SyncStep>()
+        val report = luis.synchronizer.sync(onStep = steps::add)
+
+        report.sent shouldBe 0
+        writeCount shouldBe 0
+        steps shouldBe listOf(SyncStep.READING, SyncStep.SAVING_LOCAL)
+    }
+
+    @Test
+    fun `conflict on write triggers re-read, merge, and retry without losing data`() = runTest {
+        val clock = Clock()
+        var remoteContent: String? = null
+        var writes = 0
+        val anaFile = object : LedgerTransport {
+            override suspend fun read(): String? = remoteContent
+            override suspend fun write(content: String) {
+                remoteContent = content
+            }
+        }
+        val ana = Device("Ana", anaFile, clock)
+        ana.put("t1", 10)
+        ana.sync()
+
+        val luisFile = object : LedgerTransport {
+            override suspend fun read(): String? = remoteContent
+            override suspend fun write(content: String) {
+                writes++
+                if (writes == 1) {
+                    // Simulate Ana sneaking in a write right before Luis uploads.
+                    ana.put("t2", 25)
+                    ana.sync()
+                    throw SharedLedgerException.Conflict()
+                }
+                remoteContent = content
+            }
+        }
+        val luis = Device("Luis", luisFile, clock)
+        luis.sync()
+        writes = 0
+        luis.put("t3", 50)
+
+        luis.sync()
+
+        writes shouldBe 2
+        luis.db.rows.keys.map { it.id }.toSet() shouldBe setOf("t1", "t2", "t3")
+        val finalDoc = json.decodeFromString(SharedLedgerDocument.serializer(), remoteContent!!)
+        finalDoc.records.map { it.id }.toSet() shouldBe setOf("t1", "t2", "t3")
+    }
 }

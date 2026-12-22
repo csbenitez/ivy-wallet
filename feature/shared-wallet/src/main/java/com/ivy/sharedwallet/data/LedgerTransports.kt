@@ -1,14 +1,19 @@
 package com.ivy.sharedwallet.data
 
 import android.content.Context
+import android.content.res.AssetFileDescriptor
 import android.net.Uri
+import android.os.CancellationSignal
 import android.provider.OpenableColumns
 import com.ivy.sharedwallet.engine.LedgerTransport
+import com.ivy.sharedwallet.engine.SharedLedgerException
 import dagger.hilt.android.qualifiers.ApplicationContext
-import kotlinx.coroutines.Dispatchers
-import kotlinx.coroutines.withContext
+import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.CompletableDeferred
+import kotlinx.coroutines.TimeoutCancellationException
+import kotlinx.coroutines.withTimeout
 import java.io.FileNotFoundException
-import java.io.OutputStream
+import java.util.concurrent.atomic.AtomicBoolean
 import javax.inject.Inject
 
 /**
@@ -74,23 +79,91 @@ class DocumentFileTransport(
     private val context: Context,
     private val uri: Uri,
 ) : LedgerTransport {
-    override suspend fun read(): String? = withContext(Dispatchers.IO) {
-        val stream = context.contentResolver.openInputStream(uri)
+    override suspend fun read(): String? = runCancellableIo(OPERATION_READ) { signal ->
+        val descriptor = context.contentResolver.openAssetFileDescriptor(uri, "r", signal)
             ?: throw FileNotFoundException(uri.toString())
-        stream.bufferedReader(Charsets.UTF_8).use { it.readText() }
+        descriptor.use { afd ->
+            afd.createInputStream().bufferedReader(Charsets.UTF_8).use { it.readText() }
+        }
     }
 
-    override suspend fun write(content: String): Unit = withContext(Dispatchers.IO) {
-        // "wt" truncates the file; some providers only support "w".
-        val stream = openForWriting() ?: throw FileNotFoundException(uri.toString())
-        stream.bufferedWriter(Charsets.UTF_8).use { it.write(content) }
+    override suspend fun write(content: String): Unit = runCancellableIo(OPERATION_WRITE) { signal ->
+        val descriptor = openForWriting(signal)
+            ?: throw FileNotFoundException(uri.toString())
+        descriptor.use { afd ->
+            afd.createOutputStream().bufferedWriter(Charsets.UTF_8).use { writer ->
+                writer.write(content)
+                writer.flush()
+            }
+        }
     }
 
-    private fun openForWriting(): OutputStream? = try {
-        context.contentResolver.openOutputStream(uri, "wt")
-    } catch (e: IllegalArgumentException) {
-        context.contentResolver.openOutputStream(uri, "w")
-    } catch (e: FileNotFoundException) {
-        context.contentResolver.openOutputStream(uri, "w")
+    private fun openForWriting(signal: CancellationSignal): AssetFileDescriptor? {
+        val isGoogleDrive = uri.authority?.contains("com.google.android.apps.docs", ignoreCase = true) == true
+        val modes = if (isGoogleDrive) listOf("w", "rwt", "wt") else listOf("wt", "w")
+        var lastError: Exception? = null
+        for (mode in modes) {
+            try {
+                return context.contentResolver.openAssetFileDescriptor(uri, mode, signal)
+            } catch (e: IllegalArgumentException) {
+                lastError = e
+            } catch (e: FileNotFoundException) {
+                lastError = e
+            } catch (e: UnsupportedOperationException) {
+                lastError = e
+            }
+        }
+        lastError?.let { throw it }
+        return null
+    }
+
+    @Suppress("TooGenericExceptionCaught")
+    private suspend fun <T> runCancellableIo(
+        operation: String,
+        timeoutMs: Long = IO_TIMEOUT_MS,
+        block: (CancellationSignal) -> T,
+    ): T {
+        val signal = CancellationSignal()
+        val deferred = CompletableDeferred<T>()
+        val finished = AtomicBoolean(false)
+        val thread = Thread(
+            {
+                try {
+                    val value = block(signal)
+                    if (finished.compareAndSet(false, true)) {
+                        deferred.complete(value)
+                    }
+                } catch (t: Throwable) {
+                    if (finished.compareAndSet(false, true)) {
+                        deferred.completeExceptionally(t)
+                    }
+                }
+            },
+            "shared-ledger-$operation",
+        ).apply {
+            isDaemon = true
+            start()
+        }
+        return try {
+            withTimeout(timeoutMs) {
+                deferred.await()
+            }
+        } catch (e: TimeoutCancellationException) {
+            finished.set(true)
+            signal.cancel()
+            thread.interrupt()
+            throw SharedLedgerException.Timeout(operation, e)
+        } catch (e: CancellationException) {
+            finished.set(true)
+            signal.cancel()
+            thread.interrupt()
+            throw e
+        }
+    }
+
+    companion object {
+        const val OPERATION_READ = "read"
+        const val OPERATION_WRITE = "write"
+        private const val IO_TIMEOUT_MS = 25_000L
     }
 }

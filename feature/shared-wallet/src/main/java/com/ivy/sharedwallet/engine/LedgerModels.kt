@@ -140,7 +140,16 @@ data class SyncReport(
     val members: List<LedgerMember>,
 )
 
-sealed class SharedLedgerException(message: String) : Exception(message) {
+enum class SyncStep {
+    READING,
+    SAVING_LOCAL,
+    WRITING,
+}
+
+sealed class SharedLedgerException(
+    message: String,
+    cause: Throwable? = null,
+) : Exception(message, cause) {
     class NotShared : SharedLedgerException("This workspace isn't shared")
     class InvalidDocument(cause: String) :
         SharedLedgerException("The file isn't an Ivy Wallet shared workspace: $cause")
@@ -148,4 +157,14 @@ sealed class SharedLedgerException(message: String) : Exception(message) {
     class AlreadyShared : SharedLedgerException("The file already contains a shared workspace. Join it instead.")
     class UnsupportedVersion(version: Int) :
         SharedLedgerException("The shared workspace uses a newer format ($version). Update the app.")
+    class Timeout(val operation: String, cause: Throwable? = null) :
+        SharedLedgerException("Timed out during $operation", cause)
+    class Conflict(cause: Throwable? = null) :
+        SharedLedgerException("The shared file changed during sync", cause)
+    class Unauthorized(cause: Throwable? = null) :
+        SharedLedgerException("Authentication required or invalid credentials", cause)
+    class Forbidden(cause: Throwable? = null) :
+        SharedLedgerException("Write permission denied on the shared file", cause)
+    class NotFound(cause: Throwable? = null) :
+        SharedLedgerException("Shared file not found", cause)
 }

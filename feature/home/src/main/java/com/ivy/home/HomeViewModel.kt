@@ -7,6 +7,7 @@ import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.setValue
 import androidx.lifecycle.viewModelScope
+import com.ivy.base.Toaster
 import com.ivy.base.legacy.Theme
 import com.ivy.base.legacy.Transaction
 import com.ivy.base.legacy.TransactionHistoryItem
@@ -15,6 +16,7 @@ import com.ivy.base.time.TimeProvider
 import com.ivy.data.model.primitive.AssetCode
 import com.ivy.data.repository.CategoryRepository
 import com.ivy.data.repository.mapper.TransactionMapper
+import com.ivy.data.workspace.WorkspaceSyncTrigger
 import com.ivy.domain.features.Features
 import com.ivy.domain.usecase.exchange.SyncExchangeRatesUseCase
 import com.ivy.frp.fixUnit
@@ -67,6 +69,7 @@ import javax.inject.Inject
 
 @Stable
 @HiltViewModel
+@Suppress("LongParameterList")
 class HomeViewModel @Inject constructor(
     private val ivyContext: IvyWalletCtx,
     private val nav: Navigation,
@@ -92,7 +95,9 @@ class HomeViewModel @Inject constructor(
     private val transactionMapper: TransactionMapper,
     private val timeProvider: TimeProvider,
     private val timeConverter: TimeConverter,
-    private val features: Features
+    private val features: Features,
+    private val workspaceSyncTrigger: WorkspaceSyncTrigger,
+    private val toaster: Toaster,
 ) : ComposeViewModel<HomeState, HomeEvent>() {
     private var currentTheme by mutableStateOf(Theme.AUTO)
     private var name by mutableStateOf("")
@@ -132,6 +137,7 @@ class HomeViewModel @Inject constructor(
     private var hideBalance by mutableStateOf(false)
     private var hideIncome by mutableStateOf(false)
     private var expanded by mutableStateOf(true)
+    private var isRefreshing by mutableStateOf(false)
 
     @Composable
     override fun uiState(): HomeState {
@@ -154,7 +160,8 @@ class HomeViewModel @Inject constructor(
             hideBalance = getHideBalance(),
             expanded = getExpanded(),
             hideIncome = getHideIncome(),
-            shouldShowAccountSpecificColorInTransactions = getShouldShowAccountSpecificColorInTransactions()
+            shouldShowAccountSpecificColorInTransactions = getShouldShowAccountSpecificColorInTransactions(),
+            isRefreshing = getIsRefreshing(),
         )
     }
 
@@ -233,6 +240,11 @@ class HomeViewModel @Inject constructor(
         return hideIncome
     }
 
+    @Composable
+    private fun getIsRefreshing(): Boolean {
+        return isRefreshing
+    }
+
     override fun onEvent(event: HomeEvent) {
         viewModelScope.launch {
             when (event) {
@@ -252,7 +264,21 @@ class HomeViewModel @Inject constructor(
                 HomeEvent.SwitchTheme -> switchTheme()
                 is HomeEvent.DismissCustomerJourneyCard -> dismissCustomerJourneyCard(event.card)
                 is HomeEvent.SetExpanded -> setExpanded(event.expanded)
+                HomeEvent.Refresh -> refresh()
             }
+        }
+    }
+
+    private suspend fun refresh() {
+        if (isRefreshing) return
+        isRefreshing = true
+        try {
+            workspaceSyncTrigger.syncActiveWorkspace().onFailure { error ->
+                toaster.show(error.message ?: error.javaClass.simpleName)
+            }
+            reload()
+        } finally {
+            isRefreshing = false
         }
     }
 

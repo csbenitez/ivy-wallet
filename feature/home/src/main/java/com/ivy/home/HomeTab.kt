@@ -2,6 +2,7 @@ package com.ivy.home
 
 import androidx.compose.animation.ExperimentalAnimationApi
 import androidx.compose.foundation.ExperimentalFoundationApi
+import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.BoxWithConstraintsScope
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Spacer
@@ -10,11 +11,17 @@ import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.systemBarsPadding
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.LazyListState
+import androidx.compose.material3.ExperimentalMaterial3Api
+import androidx.compose.material3.pulltorefresh.PullToRefreshContainer
+import androidx.compose.material3.pulltorefresh.rememberPullToRefreshState
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.runtime.setValue
+import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.input.nestedscroll.NestedScrollConnection
@@ -48,7 +55,6 @@ import com.ivy.legacy.ui.component.transaction.TransactionsDividerLine
 import com.ivy.legacy.ui.component.transaction.transactions
 import com.ivy.legacy.utils.horizontalSwipeListener
 import com.ivy.legacy.utils.rememberSwipeListenerState
-import com.ivy.legacy.utils.verticalSwipeListener
 import com.ivy.navigation.IvyPreview
 import com.ivy.navigation.screenScopedViewModel
 import com.ivy.ui.R
@@ -76,6 +82,7 @@ fun BoxWithConstraintsScope.HomeTab() {
 }
 
 @Suppress("LongMethod")
+@OptIn(ExperimentalMaterial3Api::class)
 @ExperimentalAnimationApi
 @ExperimentalFoundationApi
 @Composable
@@ -98,19 +105,25 @@ fun BoxWithConstraintsScope.HomeUi(
         ivyContext.setMoreMenuExpanded(expanded)
     }
 
+    val currentOnEvent by rememberUpdatedState(onEvent)
+    val pullToRefreshState = rememberPullToRefreshState()
+    LaunchedEffect(pullToRefreshState.isRefreshing) {
+        if (pullToRefreshState.isRefreshing) {
+            currentOnEvent(HomeEvent.Refresh)
+        }
+    }
+    LaunchedEffect(uiState.isRefreshing) {
+        if (!uiState.isRefreshing && pullToRefreshState.isRefreshing) {
+            pullToRefreshState.endRefresh()
+        }
+    }
+
     val baseCurrency = uiState.baseData.baseCurrency
 
     Column(
         modifier = modifier
             .fillMaxSize()
             .systemBarsPadding()
-            .verticalSwipeListener(
-                sensitivity = Constants.SWIPE_DOWN_THRESHOLD_OPEN_MORE_MENU,
-                state = rememberSwipeListenerState(),
-                onSwipeDown = {
-                    setMoreMenuExpanded(true)
-                }
-            )
             .horizontalSwipeListener(
                 sensitivity = SWIPE_HORIZONTAL_THRESHOLD,
                 state = rememberSwipeListenerState(),
@@ -157,59 +170,68 @@ fun BoxWithConstraintsScope.HomeUi(
             }
         )
 
-        HomeLazyColumn(
-            hideBalance = uiState.hideBalance,
-            hideIncome = uiState.hideIncome,
-            onSetExpand = {
-                onEvent(HomeEvent.SetExpanded(it))
-            },
-            balance = uiState.balance,
-            onOpenMoreMenu = {
-                setMoreMenuExpanded(true)
-            },
-            onBalanceClick = {
-                onEvent(HomeEvent.BalanceClick)
-            },
-            onHiddenBalanceClick = {
-                onEvent(HomeEvent.HiddenBalanceClick)
-            },
-            onHiddenIncomeClick = {
-                onEvent(HomeEvent.HiddenIncomeClick)
-            },
+        Box(
+            modifier = Modifier
+                .weight(1f)
+                .nestedScroll(pullToRefreshState.nestedScrollConnection)
+        ) {
+            HomeLazyColumn(
+                hideBalance = uiState.hideBalance,
+                hideIncome = uiState.hideIncome,
+                onSetExpand = {
+                    onEvent(HomeEvent.SetExpanded(it))
+                },
+                balance = uiState.balance,
+                onBalanceClick = {
+                    onEvent(HomeEvent.BalanceClick)
+                },
+                onHiddenBalanceClick = {
+                    onEvent(HomeEvent.HiddenBalanceClick)
+                },
+                onHiddenIncomeClick = {
+                    onEvent(HomeEvent.HiddenIncomeClick)
+                },
 
-            period = uiState.period,
-            listState = listState,
+                period = uiState.period,
+                listState = listState,
 
-            baseData = uiState.baseData,
+                baseData = uiState.baseData,
 
-            upcoming = uiState.upcoming,
-            overdue = uiState.overdue,
+                upcoming = uiState.upcoming,
+                overdue = uiState.overdue,
 
-            stats = uiState.stats,
-            history = uiState.history,
+                stats = uiState.stats,
+                history = uiState.history,
 
-            customerJourneyCards = uiState.customerJourneyCards,
-            shouldShowAccountSpecificColorInTransactions = uiState.shouldShowAccountSpecificColorInTransactions,
+                customerJourneyCards = uiState.customerJourneyCards,
+                shouldShowAccountSpecificColorInTransactions = uiState.shouldShowAccountSpecificColorInTransactions,
 
-            onPayOrGet = forward<Transaction>() then2 {
-                HomeEvent.PayOrGetPlanned(it)
-            } then2 onEvent,
-            onDismiss = forward<CustomerJourneyCardModel>() then2 {
-                HomeEvent.DismissCustomerJourneyCard(it)
-            } then2 onEvent,
-            onSkipTransaction = forward<Transaction>() then2 {
-                HomeEvent.SkipPlanned(it)
-            } then2 onEvent,
-            setUpcomingExpanded = forward<Boolean>() then2 {
-                HomeEvent.SetUpcomingExpanded(it)
-            } then2 onEvent,
-            setOverdueExpanded = forward<Boolean>() then2 {
-                HomeEvent.SetOverdueExpanded(it)
-            } then2 onEvent,
-            onSkipAllTransactions = {
-                skipAllModalVisible = true
+                onPayOrGet = forward<Transaction>() then2 {
+                    HomeEvent.PayOrGetPlanned(it)
+                } then2 onEvent,
+                onDismiss = forward<CustomerJourneyCardModel>() then2 {
+                    HomeEvent.DismissCustomerJourneyCard(it)
+                } then2 onEvent,
+                onSkipTransaction = forward<Transaction>() then2 {
+                    HomeEvent.SkipPlanned(it)
+                } then2 onEvent,
+                setUpcomingExpanded = forward<Boolean>() then2 {
+                    HomeEvent.SetUpcomingExpanded(it)
+                } then2 onEvent,
+                setOverdueExpanded = forward<Boolean>() then2 {
+                    HomeEvent.SetOverdueExpanded(it)
+                } then2 onEvent,
+                onSkipAllTransactions = {
+                    skipAllModalVisible = true
+                }
+            )
+            if (pullToRefreshState.isRefreshing || pullToRefreshState.progress > 0f) {
+                PullToRefreshContainer(
+                    state = pullToRefreshState,
+                    modifier = Modifier.align(Alignment.TopCenter),
+                )
             }
-        )
+        }
     }
 
     MoreMenu(
@@ -303,7 +325,6 @@ fun HomeLazyColumn(
     setUpcomingExpanded: (Boolean) -> Unit,
     setOverdueExpanded: (Boolean) -> Unit,
 
-    onOpenMoreMenu: () -> Unit,
     onBalanceClick: () -> Unit,
 
     onPayOrGet: (Transaction) -> Unit,
@@ -349,7 +370,6 @@ fun HomeLazyColumn(
                 monthlyIncome = stats.income.toDouble(),
                 monthlyExpenses = stats.expense.toDouble(),
 
-                onOpenMoreMenu = onOpenMoreMenu,
                 onBalanceClick = onBalanceClick,
                 onHiddenBalanceClick = onHiddenBalanceClick,
                 percentExpanded = 1f,
@@ -432,7 +452,8 @@ private fun BoxWithConstraintsScope.PreviewHomeTab(isDark: Boolean = false) {
                 hideBalance = false,
                 hideIncome = false,
                 expanded = false,
-                shouldShowAccountSpecificColorInTransactions = false
+                shouldShowAccountSpecificColorInTransactions = false,
+                isRefreshing = false,
             ),
             onEvent = {}
         )
